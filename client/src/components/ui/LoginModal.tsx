@@ -124,9 +124,11 @@ const LoginModal = () => {
               <TextInput
                 id={`${mode}-password`}
                 type="password"
+                minLength={mode === 'signup' ? 12 : undefined}
+                maxLength={72}
                 required
                 label="Password"
-                helperText={mode === 'signup' ? 'Use at least 8 characters.' : undefined}
+                helperText={mode === 'signup' ? 'Use 12+ characters, at most 72 UTF-8 bytes.' : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />

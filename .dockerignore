@@ -19,3 +19,9 @@ client/node_modules/
 client/dist/
 node_modules/
 
+
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key

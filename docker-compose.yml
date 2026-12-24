@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: auralis
       POSTGRES_USER: auralis
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     # Internal-only database; no unauthenticated host port is published.
     volumes:
       - auralis_pg:/var/lib/postgresql/data
@@ -37,7 +37,7 @@ services:
     container_name: auralis_api
     env_file: .env
     environment:
-      - DATABASE_URL=postgresql+asyncpg://auralis:${POSTGRES_PASSWORD}@postgres:5432/auralis
+      - DATABASE_URL=postgresql+asyncpg://auralis:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/auralis
       - REDIS_URL=redis://redis:6379/0
       - POSTGRES_HOST=postgres
       - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME}
@@ -53,6 +53,10 @@ services:
     volumes:
       - ./data:/app/server/data
       - ./vectorstore:/app/server/vectorstore
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: on-failure
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

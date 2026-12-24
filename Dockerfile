@@ -7,14 +7,13 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY server/requirements.txt .
-RUN pip install --default-timeout=1000 --no-cache-dir -r requirements.txt hf_transfer
-ENV HF_HUB_ENABLE_HF_TRANSFER=1
-
-RUN pip uninstall -y accelerate
-RUN pip install langchain-google-genai
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server/ .
 
+RUN groupadd --system auralis && useradd --system --gid auralis --create-home auralis
+USER auralis
+
 EXPOSE 8000
 
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws-max-size", "16384"]

@@ -1,0 +1,76 @@
+name: Security and tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install verified test wheels
+        run: |
+          python3.12 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
+          .venv/bin/python -m pip check
+      - name: Security regressions
+        run: .venv/bin/python -m unittest discover -s security_tests -v
+      - name: Offline unit tests
+        run: >-
+          .venv/bin/python -m pytest -q tests/test_memory.py tests/test_strategies.py
+          tests/test_handoff.py tests/test_explainability.py tests/test_persona_templates.py
+
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - run: node security-tests.mjs
+      - run: npm run build
+      - run: npm run lint
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Audit frontend lockfile
+        working-directory: client
+        run: npm audit --audit-level=high
+      - name: Audit hashed Python test dependencies
+        if: ${{ !cancelled() }}
+        run: pipx run --python python3.12 --spec pip-audit==2.10.0 pip-audit --strict --disable-pip --require-hashes -r server/requirements-ci.txt
+      - name: Audit server requirements including transitive dependencies
+        if: ${{ !cancelled() }}
+        env:
+          PIP_ONLY_BINARY: ':all:'
+        run: pipx run --python python3.12 --spec pip-audit==2.10.0 pip-audit --strict -r server/requirements.txt

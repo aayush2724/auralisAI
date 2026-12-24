@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # ─── Request ──────────────────────────────────────────────────────────────────
 
@@ -183,8 +183,24 @@ class UserResponse(BaseModel):
 class SignupRequest(BaseModel):
     """Request body for email/password signup."""
 
-    email: str = Field(description="User email address.")
-    password: str = Field(description="User password.")
+    email: str = Field(min_length=3, max_length=320, description="User email address.")
+    password: str = Field(min_length=12, max_length=72, description="12+ characters, at most 72 UTF-8 bytes.")
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        local, separator, domain = value.partition("@")
+        if not separator or not local or not domain or "@" in domain or any(c.isspace() for c in value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
 
 
 # ─── Analytics ────────────────────────────────────────────────────────────────

@@ -49,6 +49,7 @@ export const useChat = (sessionId: string) => {
       const data = await chatRequest<ChatResponse>(req);
       appendAssistantMessage(data, message);
     } catch (error: unknown) {
+      if (axios.isCancel(error)) return;
       let errMsg = "The AI is currently busy, please try again in a moment.";
       if (axios.isAxiosError(error)) {
         errMsg = error.response?.data?.detail || errMsg;
@@ -78,6 +79,7 @@ export const useChat = (sessionId: string) => {
 
     const socket = new WebSocket(buildWebSocketUrl(), ['auralis', `bearer.${token}`]);
     socket.onmessage = (event) => {
+      if (sessionStorage.getItem('auralis_token') !== token) return;
       try {
         const payload: WebSocketEvent = JSON.parse(event.data);
         if (payload.type === 'chat_response') {

@@ -38,6 +38,8 @@ from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
 # Re-use the shared async engine from memory.db to avoid creating a second pool.
 from src.memory.db import _get_engine
@@ -59,9 +61,9 @@ _DEMO_EMAIL: str | None = os.getenv("DEMO_EMAIL")
 _DEMO_PASSWORD: str | None = os.getenv("DEMO_PASSWORD")
 _FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:4000")
 
-if not JWT_SECRET_KEY:
-    logger.critical("SECURITY ERROR: JWT_SECRET_KEY environment variable is missing.")
-    raise RuntimeError("JWT_SECRET_KEY environment variable is missing.")
+if not JWT_SECRET_KEY or len(JWT_SECRET_KEY.encode("utf-8")) < 32:
+    logger.critical("SECURITY ERROR: JWT_SECRET_KEY must contain at least 32 bytes.")
+    raise RuntimeError("JWT_SECRET_KEY must contain at least 32 bytes.")
 
 if not _ADMIN_EMAIL or not _ADMIN_PASSWORD:
     logger.warning(
@@ -74,6 +76,11 @@ if not _DEMO_EMAIL or not _DEMO_PASSWORD:
         "DEMO_EMAIL or DEMO_PASSWORD is not set in the environment. "
         "The public demo user will not be seeded."
     )
+
+if JWT_ALGORITHM != "HS256":
+    raise RuntimeError("JWT_ALGORITHM must be HS256")
+if not 1 <= ACCESS_TOKEN_EXPIRE_MINUTES <= 1440:
+    raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be between 1 and 1440")
 
 # ─── Roles ────────────────────────────────────────────────────────────────────
 
@@ -89,11 +96,15 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 def hash_password(plain: str) -> str:
     """Return the bcrypt hash of *plain*."""
+    if len(plain) < 12 or len(plain.encode("utf-8")) > 72:
+        raise ValueError("Password must have 12+ characters and at most 72 UTF-8 bytes")
     return _pwd_context.hash(plain)
 
 
 def verify_password(plain: str, hashed: str) -> bool:
     """Return True if *plain* matches *hashed*."""
+    if not plain or len(plain.encode("utf-8")) > 72:
+        return False
     return _pwd_context.verify(plain, hashed)
 
 
@@ -146,7 +157,7 @@ async def init_users_db() -> None:
 
 async def seed_admin() -> None:
     """
-    Insert or update default admin user credentials from ADMIN_EMAIL / ADMIN_PASSWORD env vars.
+    Insert default admin user credentials from ADMIN_EMAIL / ADMIN_PASSWORD env vars.
     """
     if not _ADMIN_EMAIL or not _ADMIN_PASSWORD:
         return
@@ -156,18 +167,16 @@ async def seed_admin() -> None:
     sql = text("""
         INSERT INTO users (email, hashed_password, role)
         VALUES (:email, :hashed, 'admin')
-        ON CONFLICT (email) DO UPDATE SET
-            hashed_password = EXCLUDED.hashed_password,
-            role = 'admin'
+        ON CONFLICT (email) DO NOTHING
     """)
     async with engine.begin() as conn:
         await conn.execute(sql, {"email": _ADMIN_EMAIL, "hashed": hashed})
-        logger.info("Default administrator seeded or synchronized")
+        logger.info("Default administrator seed checked")
 
 
 async def seed_demo_user() -> None:
     """
-    Insert or update default demo user credentials from DEMO_EMAIL / DEMO_PASSWORD env vars.
+    Insert default demo user credentials from DEMO_EMAIL / DEMO_PASSWORD env vars.
     """
     if not _DEMO_EMAIL or not _DEMO_PASSWORD:
         return
@@ -177,13 +186,11 @@ async def seed_demo_user() -> None:
     sql = text("""
         INSERT INTO users (email, hashed_password, role)
         VALUES (:email, :hashed, 'sales_rep')
-        ON CONFLICT (email) DO UPDATE SET
-            hashed_password = EXCLUDED.hashed_password,
-            role = 'sales_rep'
+        ON CONFLICT (email) DO NOTHING
     """)
     async with engine.begin() as conn:
         await conn.execute(sql, {"email": _DEMO_EMAIL, "hashed": hashed})
-        logger.info("Demo sales representative seeded or synchronized")
+        logger.info("Demo sales representative seed checked")
 
 
 # ─── DB helpers ───────────────────────────────────────────────────────────────
@@ -216,6 +223,10 @@ async def get_user_by_email(email: str) -> dict | None:
 
 
 async def create_user(email: str, password: str, role: str = "viewer") -> User:
+    from src.api.schemas import SignupRequest
+
+    validated = SignupRequest(email=email, password=password)
+    email = validated.email
     existing = await get_user_by_email(email)
     if existing:
         raise HTTPException(
@@ -230,17 +241,20 @@ async def create_user(email: str, password: str, role: str = "viewer") -> User:
         )
 
     engine = _get_engine()
-    hashed = hash_password(password)
+    hashed = await run_in_threadpool(hash_password, validated.password)
     sql = text("""
         INSERT INTO users (email, hashed_password, role)
         VALUES (:email, :hashed_password, :role)
         RETURNING id::text, email, role
     """)
-    async with engine.begin() as conn:
-        result = await conn.execute(
-            sql, {"email": email, "hashed_password": hashed, "role": role}
-        )
-        row = result.fetchone()
+    try:
+        async with engine.begin() as conn:
+            result = await conn.execute(
+                sql, {"email": email, "hashed_password": hashed, "role": role}
+            )
+            row = result.fetchone()
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.") from None
 
     if row is None:
         raise HTTPException(
@@ -252,7 +266,7 @@ async def create_user(email: str, password: str, role: str = "viewer") -> User:
         id=row.id,
         email=row.email,
         role=row.role,
-        workspace_id=row["id"],
+        workspace_id=row.id,
     )
 
 
@@ -262,10 +276,10 @@ async def authenticate_user(email: str, password: str) -> User | None:
 
     Returns a ``User`` on success, or ``None`` if credentials are invalid.
     """
-    row = await get_user_by_email(email)
+    row = await get_user_by_email(email.strip().lower())
     if not row:
         return None
-    if not verify_password(password, row["hashed_password"]):
+    if not await run_in_threadpool(verify_password, password, row["hashed_password"]):
         return None
     return User(
         id=row["id"],
@@ -337,11 +351,14 @@ async def get_current_user_from_token(token: str) -> User:
     mechanism is not available.
     """
     try:
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(
+            token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM],
+            options={"require_exp": True, "require_sub": True},
+        )
         user_id: str | None = payload.get("sub")
         email: str | None = payload.get("email")
         role: str | None = payload.get("role")
-        if not user_id or not email or not role:
+        if not all(isinstance(value, str) and value for value in (user_id, email, role)):
             raise _credentials_exception
     except JWTError:
         raise _credentials_exception

@@ -20,7 +20,8 @@ ENV/
 # ─── Environment files ────────────────────────────
 .env
 .env.local
-.env.*.local
+.env.*
+!.env.example
 
 # ─── Vector store (large binary) ──────────────────
 vectorstore/
@@ -49,3 +50,6 @@ logs/
 # ─── Data (large files tracked separately) ────────
 data/*.pdf
 data/*.csv
+
+*.pem
+*.key

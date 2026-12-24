@@ -32,8 +32,20 @@ function attachAuthInterceptors(instance: import('axios').AxiosInstance) {
   );
 
   instance.interceptors.response.use(
-    (response) => response,
+    (response) => {
+      const sentToken = response.config.headers.Authorization;
+      const currentToken = sessionStorage.getItem('auralis_token');
+      if (sentToken !== (currentToken ? `Bearer ${currentToken}` : undefined)) {
+        throw new axios.CanceledError('Authentication changed');
+      }
+      return response;
+    },
     (error) => {
+      const sentToken = error.config?.headers?.Authorization;
+      const currentToken = sessionStorage.getItem('auralis_token');
+      if (sentToken !== (currentToken ? `Bearer ${currentToken}` : undefined)) {
+        return Promise.reject(new axios.CanceledError('Authentication changed'));
+      }
       if (error.response?.status === 401) {
         useAuthStore.getState().clearToken();
       }
@@ -45,21 +57,10 @@ function attachAuthInterceptors(instance: import('axios').AxiosInstance) {
 attachAuthInterceptors(client);
 attachAuthInterceptors(chatClient);
 
-export async function chatRequest<T>(reqBody: unknown, retries = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const { data } = await chatClient.post<T>('/chat', reqBody);
-      return data;
-    } catch (err) {
-      lastError = err;
-      if (attempt < retries) {
-        const delay = Math.min(1000 * 2 ** attempt, 8000);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
-  }
-  throw lastError;
+export async function chatRequest<T>(reqBody: unknown): Promise<T> {
+  // A timed-out POST may already have saved a turn or sent a handoff.
+  const { data } = await chatClient.post<T>('/chat', reqBody);
+  return data;
 }
 
 export default client;

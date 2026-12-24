@@ -35,7 +35,9 @@ OpenAPI docs
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import time
 from collections import deque
 from typing import Any
@@ -77,9 +79,8 @@ router = APIRouter()
 async def _run_chat_turn(
     session_id: str,
     message: str,
-    owner_id: str | None = None,
-    user_email: str | None = None,
-    workspace_id: str | None = None,
+    owner_id: str,
+    workspace_id: str,
 ) -> tuple[ChatResponse, dict, ConversationMemory]:
     # ── Step 1: Load or create ConversationMemory ─────────────────────────────
     memory = await ConversationMemory.from_session(session_id, owner_id, workspace_id)
@@ -140,22 +141,18 @@ async def _run_chat_turn(
         memory_context=memory.get_context_string(),
     )
 
-    asyncio.create_task(
-        log_event(
-            session_id=session_id,
-            state=state,
-            did_convert=bool(response.should_handoff),
-        )
+    return response, state, memory
+
+
+async def _record_chat_turn(response: ChatResponse, state: dict, user: User) -> None:
+    # Only publish events after persistence has accepted the session ownership.
+    await log_event(
+        session_id=response.session_id, state=state,
+        did_convert=bool(response.should_handoff),
+        owner_id=user.id, workspace_id=user.workspace_id,
     )
     if response.should_handoff:
-        asyncio.create_task(
-            fire_webhooks(
-                session_id=session_id,
-                state=state,
-                user_email=user_email,
-            )
-        )
-    return response, state, memory
+        await fire_webhooks(response.session_id, state, user.email)
 
 
 def _extract_ws_token(websocket: WebSocket) -> str | None:
@@ -220,7 +217,6 @@ async def chat(
             session_id=session_id,
             message=message,
             owner_id=current_user.id,
-            user_email=current_user.email,
             workspace_id=current_user.workspace_id,
         )
 
@@ -247,6 +243,8 @@ async def chat(
             current_user.workspace_id,
             messages=messages_list,
         )
+
+        await _record_chat_turn(response, state, current_user)
 
         # ── Log handoff event if triggered ────────────────────────────────────
         if response.should_handoff:
@@ -332,15 +330,25 @@ async def chat_websocket(websocket: WebSocket) -> None:
 
     try:
         while True:
-            payload = await websocket.receive_json()
+            raw = await asyncio.wait_for(websocket.receive_text(), timeout=60)
+            if len(raw.encode("utf-8")) > 16384:
+                await websocket.close(code=1009, reason="Message too large.")
+                return
             try:
-                request = ChatRequest.model_validate(payload)
-            except ValidationError as exc:
+                user = await get_current_user_from_token(token)
+            except HTTPException:
+                await websocket.close(code=4401, reason="Invalid or expired token.")
+                return
+            if user.role not in {"sales_rep", "admin"}:
+                await websocket.close(code=4403, reason="Insufficient role.")
+                return
+            try:
+                request = ChatRequest.model_validate(json.loads(raw))
+            except (ValidationError, ValueError):
                 await websocket.send_json(
                     {
                         "type": "error",
                         "detail": "Invalid payload. Expected: {session_id, message}.",
-                        "errors": exc.errors(),
                     }
                 )
                 continue
@@ -357,8 +365,14 @@ async def chat_websocket(websocket: WebSocket) -> None:
                 continue
 
             # Manual Rate Limiting: 20 per minute
-            now = time.time()
+            now = time.monotonic()
+            for key, timestamps in list(_ws_rate_limits.items()):
+                if not timestamps or timestamps[-1] <= now - 60:
+                    del _ws_rate_limits[key]
             if user.id not in _ws_rate_limits:
+                if len(_ws_rate_limits) >= 10000:
+                    await websocket.close(code=1013, reason="Server busy.")
+                    return
                 _ws_rate_limits[user.id] = deque()
 
             user_timestamps = _ws_rate_limits[user.id]
@@ -382,7 +396,6 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     session_id=session_id,
                     message=message,
                     owner_id=user.id,
-                    user_email=user.email,
                     workspace_id=user.workspace_id,
                 )
 
@@ -409,6 +422,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     user.workspace_id,
                     messages=messages_list,
                 )
+                await _record_chat_turn(response, state, user)
             except PermissionError as e:
                 await websocket.send_json(
                     {
@@ -443,6 +457,8 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     "data": response.model_dump(),
                 }
             )
+    except TimeoutError:
+        await websocket.close(code=1000, reason="Idle timeout.")
     except WebSocketDisconnect:
         logger.debug("WebSocket disconnected")
     except KnowledgeBaseUnavailableError as exc:
@@ -495,12 +511,7 @@ async def get_session_facts(
             status_code=400, detail="`session_id` must be a non-empty string."
         )
 
-    logger.info(
-        "GET /session/%s | user=%s role=%s",
-        session_id,
-        current_user.email,
-        current_user.role,
-    )
+    logger.info("Session facts requested | role=%s", current_user.role)
 
     try:
         facts = await load_session(session_id, owner_id=current_user.id, workspace_id=current_user.workspace_id)

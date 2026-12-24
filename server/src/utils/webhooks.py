@@ -26,8 +26,12 @@ async def fire_webhooks(
     """Send minimal handoff metadata only when explicit opt-in is enabled."""
     if os.getenv("AURALIS_WEBHOOKS_ENABLED", "false").lower() != "true":
         return
-    slack_url = _configured_https_url("SLACK_WEBHOOK_URL")
-    crm_url = _configured_https_url("CRM_WEBHOOK_URL")
+    try:
+        slack_url = _configured_https_url("SLACK_WEBHOOK_URL")
+        crm_url = _configured_https_url("CRM_WEBHOOK_URL")
+    except ValueError:
+        logger.warning("Webhook configuration rejected")
+        return
     if not slack_url and not crm_url:
         return
 

@@ -64,13 +64,16 @@ def _get_engine() -> AsyncEngine:
                 "postgresql://", "postgresql+asyncpg://", 1
             )
 
-        # Parse and filter out query parameters unsupported by asyncpg
+        # SQLAlchemy passes query parameters as asyncpg keyword arguments.
         parsed = urlparse(database_url)
-        query_params = parse_qsl(parsed.query)
-        filtered_params = [
-            (k, v) for k, v in query_params if k not in ("channel_binding", "sslmode")
-        ]
-        database_url = urlunparse(parsed._replace(query=urlencode(filtered_params)))
+        query_params = dict(parse_qsl(parsed.query))
+        if "channel_binding" in query_params:
+            raise ValueError("channel_binding is unsupported; configure a supported database DSN")
+        if "sslmode" in query_params:
+            if "ssl" in query_params:
+                raise ValueError("Specify only one of sslmode and ssl")
+            query_params["ssl"] = query_params.pop("sslmode")
+        database_url = urlunparse(parsed._replace(query=urlencode(query_params)))
 
         _engine = create_async_engine(
             database_url,

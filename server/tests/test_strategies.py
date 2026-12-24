@@ -36,6 +36,12 @@ from src.strategies.router import get_strategy_prompt, list_strategies
 # ─── Shared fixtures ──────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def offline_competitor_lookup(monkeypatch):
+    # Prompt tests use the supplied documents without opening a live index.
+    monkeypatch.setattr("src.rag.retriever.retrieve", lambda query, top_k: [])
+
+
 def _make_state(
     obj_label: str = "price", persona: str = "CEO", **overrides
 ) -> GraphState:

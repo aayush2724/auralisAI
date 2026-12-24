@@ -26,22 +26,26 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
 
 # pyrefly: ignore [missing-import]
 from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from src.analytics.tracker import init_analytics_db
-from src.api.auth import init_users_db, seed_admin, seed_demo_user
+from src.api.auth import User, init_users_db, require_roles, seed_admin, seed_demo_user
 from src.api.routes.analytics import router as analytics_router
 from src.api.routes.auth import router as auth_router
 from src.api.routes.chat import router as chat_router
 from src.api.routes.kb import router as kb_router
 from src.api.schemas import HealthResponse
+from src.api.security import SecurityMiddleware
 from src.memory.db import init_db
 from src.utils.limiter import limiter
 from src.utils.logger import get_logger
@@ -99,6 +103,13 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # Pydantic errors can contain the submitted password or conversation text.
+    errors = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
 # ─── CORS ─────────────────────────────────────────────────────────────────────
 
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:4000,http://localhost:5173")
@@ -138,9 +149,15 @@ async def logging_middleware(request: Request, call_next):
         raise
 
 
-# ─── Prometheus auto-instrumentation (adds /metrics) ─────────────────────────
+# ─── Prometheus instrumentation and authenticated metrics ─────────────────────────
 
-Instrumentator().instrument(app).expose(app)
+Instrumentator().instrument(app)
+app.add_middleware(SecurityMiddleware)
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics(current_user: User = require_roles("admin")) -> Response:
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 # ─── Health Check ─────────────────────────────────────────────────────────────
@@ -212,4 +229,4 @@ app.openapi = _custom_openapi  # type: ignore[method-assign]
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("src.api.main:app", host="0.0.0.0", port=8001, reload=True)
+    uvicorn.run("src.api.main:app", host="127.0.0.1", port=8001, ws_max_size=16384)

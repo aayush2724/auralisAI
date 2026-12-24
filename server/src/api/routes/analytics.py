@@ -54,7 +54,7 @@ async def get_dashboard(
 ) -> DashboardResponse:
     logger.info("GET /analytics/dashboard")
 
-    data = await get_dashboard_data()
+    data = await get_dashboard_data(current_user.id, current_user.workspace_id)
 
     # Convert the raw list[dict] sentiment_trend to typed SentimentDaySnapshot models.
     sentiment_trend = [
